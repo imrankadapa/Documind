@@ -8,4 +8,8 @@ backend/texts.npy
 backend/documents.json
 .env
 node_modules/
-frontend2/dist/
+frontend/dist/
+frontend/.vite/
+frontend/coverage/
+*.log
+.DS_Store

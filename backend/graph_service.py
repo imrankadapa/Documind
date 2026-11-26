@@ -52,7 +52,6 @@ COMMON_WORDS = {
 def graph_status():
     if driver is None:
         return "disabled"
-
     try:
         driver.verify_connectivity()
         return "connected"
@@ -177,3 +176,20 @@ def search_graph(question, document_ids=None):
             return facts
     except (Neo4jError, ServiceUnavailable):
         return []
+
+
+def remove_document(document_id):
+    if driver is None:
+        return
+    try:
+        with driver.session(database=DATABASE) as session:
+            session.run(
+                """
+                MATCH (document:Document {document_id: $document_id})
+                OPTIONAL MATCH (document)-[:HAS_CHUNK]->(chunk:Chunk)
+                DETACH DELETE document, chunk
+                """,
+                document_id=document_id,
+            )
+    except (Neo4jError, ServiceUnavailable):
+        return

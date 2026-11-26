@@ -1,642 +1,277 @@
-# DocuMind: Document Question-Answering System
+# DocuMind Project Documentation
 
-## 1. Project Overview
+> **Current source of truth:** [final_project.md](./final_project.md) covers
+> implemented features, API behavior, and HEBCE limitations. This file remains
+> a concise system and setup overview.
 
-DocuMind is a local document question-answering system. A user uploads a PDF,
-TXT, or DOCX file from the Streamlit frontend. The FastAPI backend extracts the
-text, divides it into chunks, creates sentence embeddings, stores the vectors
-in FAISS, and sends the most relevant passages to Ollama for an answer.
+DocuMind is a local document-question-answering application. The React/Vite
+frontend sends files and questions to a shared FastAPI backend. The backend
+extracts text (using local Tesseract OCR when needed), indexes chunks with
+Sentence Transformers and FAISS, combines dense and BM25 retrieval with
+Reciprocal Rank Fusion, and uses local Ollama to
+generate grounded answers with source metadata.
 
-The project is intentionally kept simple so that the complete flow is easy to
-understand:
-
-```text
-Streamlit frontend
-        |
-        v
-FastAPI upload/chat API
-        |
-        +--> PDF/TXT/DOCX text extraction
-        |
-        +--> text cleaning and chunking
-        |
-        +--> Sentence Transformer embeddings
-        |
-        +--> FAISS similarity search
-        |
-        +--> Ollama answer generation
-```
-
-Neo4j is an optional helper. It stores simple document, chunk, and entity
-relationships, but FAISS is the main retrieval system and the application can
-run without Neo4j.
-
-This document covers only:
-
-- `backend/`
-- `frontend/`
-
-The separate `frontend 2` React/Vite experiment is intentionally excluded.
-
-## 2. Project Objectives
-
-The main objectives are:
-
-1. Allow users to upload multiple supported documents.
-2. Extract readable content from PDF, TXT, and DOCX files.
-3. Preserve useful metadata such as filename, document ID, file type, page, and
-   chunk number.
-4. Search uploaded content using semantic similarity.
-5. Generate answers using the retrieved document context.
-6. Show useful citations and source passages.
-7. Keep the system local and easy to run for a student project.
-8. Continue working when the optional Neo4j service is unavailable.
-
-## 3. Scope
-
-### Included
-
-- PDF text extraction using PyMuPDF.
-- TXT extraction using UTF-8 handling.
-- DOCX paragraph and table extraction using `python-docx`.
-- Multi-file upload using `multipart/form-data`.
-- Unique document IDs.
-- Original file storage in `backend/uploads/`.
-- Text chunking.
-- Sentence Transformer embeddings.
-- FAISS vector search.
-- Ollama-based answer generation.
-- Source metadata and citations.
-- Streamlit chat interface.
-- Optional Neo4j graph storage and lookup.
-- Health endpoint and clear service errors.
-
-### Not included yet
-
-- User accounts and authentication.
-- Backend-persisted chat history.
-- Delete, rename, and download document APIs.
-- OCR for scanned PDFs.
-- BM25 plus reciprocal-rank fusion.
-- Cross-encoder reranking.
-- Formal confidence scoring.
-- Automated answer-quality evaluation.
-- Full natural-language entity and relationship extraction.
-
-## 4. Existing Project Structure
+## Project structure
 
 ```text
-FastApi/
+DocuMind/
 ├── backend/
 │   ├── main.py
 │   ├── embedding_model.py
 │   ├── graph_service.py
 │   ├── requirements.txt
-│   ├── services/
-│   │   └── document_service.py
+│   ├── services/document_service.py
+│   ├── services/confidence_service.py
+│   ├── tests/test_document_ocr.py
+│   ├── tests/test_hybrid_retrieval.py
+│   ├── tests/test_confidence.py
+│   ├── tests/test_api_workflows.py
 │   ├── uploads/
 │   ├── documents.json
 │   ├── texts.npy
 │   └── vector.index
 ├── frontend/
-│   ├── frontend.py
-│   └── requirements.txt
+│   ├── src/
+│   │   ├── components/
+│   │   ├── services/api.js
+│   │   ├── main.jsx
+│   │   └── style.css
+│   ├── .env.example
+│   └── package.json
 ├── README.md
-└── PROJECT_DOCUMENTATION.md
+├── PROJECT_DOCUMENTATION.md
+└── final_project.md
 ```
 
-Generated files:
+`uploads/`, `documents.json`, `texts.npy`, and `vector.index` are generated or
+updated by the backend and should not be edited manually.
 
-- `backend/uploads/`: original uploaded files with generated storage names.
-- `backend/documents.json`: document-level metadata.
-- `backend/texts.npy`: chunk text and metadata used with FAISS.
-- `backend/vector.index`: FAISS vector index.
+## Processing flow
 
-Generated files should not be edited manually.
+1. The frontend submits one or more files as multipart data using the `files`
+   field.
+2. FastAPI accepts PDF, TXT, DOCX, PNG, JPG, and JPEG extensions.
+3. PDF pages use native text when it meets the configured threshold; otherwise
+   each low-text page is rendered by PyMuPDF and passed to local Tesseract OCR.
+   Image files use Tesseract directly. TXT and DOCX retain their existing
+   extractors.
+4. Extracted text is normalized, chunked, embedded, and indexed using the
+   existing FAISS path. Stable chunk ID, document ID, original filename, file
+   type, chunk number, and available page number are retained. The same stored
+   chunks are the source for lexical BM25 retrieval.
+5. `/llm` runs BM25 and FAISS candidate retrieval (20 each by default) on the
+   selected documents. Reciprocal Rank Fusion adds `1 / (k + rank)` for each
+   result list (default `k=60`), deduplicates by chunk ID, and orders the fused
+   candidates deterministically.
+6. The top five fused passages and their metadata are sent to the local Ollama
+   `llama3.2` model. No second-stage reranking model is used.
+7. The answer returns with source passages and filename/page/chunk/rank data,
+   plus optional `bm25_score`, `distance`, and `rrf_score` diagnostics. The
+   React UI renders answer Markdown without enabling raw HTML.
 
-## 5. System Architecture and Design
+BM25 is reconstructed from the stored chunk records at process startup and
+cached in memory. A successful upload, reindex, or service-level document
+removal from the index rebuilds FAISS and BM25 under a shared lock. The
+service-level removal helper does not delete the original upload file.
+This avoids unsafe BM25 object serialization and keeps the lexical corpus
+aligned with the active chunk store.
+The API delete route also removes the associated original upload when its
+stored path is known.
 
-### 5.1 Frontend layer
+Chat messages shown by the UI are held in browser memory only. Uploaded document
+metadata and original files persist in the backend. The API provides document
+listing and deletion endpoints, while rename and download endpoints are not yet
+implemented.
 
-The Streamlit application in [`frontend/frontend.py`](./frontend/frontend.py)
-provides:
+## Backend API
 
-- Sidebar file upload.
-- Multiple-file selection.
-- Backend online/offline status.
-- Uploaded document list.
-- Chat message history in the current browser session.
-- Source expanders for retrieved passages.
-- Optional knowledge graph facts.
+### `GET /health`
 
-The frontend sends files to FastAPI and sends questions as query parameters to
-the `/llm` endpoint.
-
-### 5.2 API layer
-
-[`backend/main.py`](./backend/main.py) contains the FastAPI application and
-keeps the request flow direct:
-
-1. Validate the uploaded filename extension.
-2. Save the original file with a UUID-based name.
-3. Select the matching extractor.
-4. Index extracted chunks.
-5. Optionally save graph data.
-6. Return successful and failed file results.
-
-For chat:
-
-1. Validate the question.
-2. Search FAISS for relevant chunks.
-3. Optionally search Neo4j for graph facts.
-4. Build a grounded prompt.
-5. Call Ollama with the `llama3.2` model.
-6. Return the generated answer and source records.
-
-### 5.3 Document processing layer
-
-[`backend/services/document_service.py`](./backend/services/document_service.py)
-contains the extraction, chunking, embedding, indexing, metadata, and
-retrieval functions.
-
-The extraction functions return a common page-like structure:
-
-```python
-{"text": "extracted text", "page": 2}
-```
-
-The `page` field is present for PDFs and omitted for TXT and DOCX files when
-there is no reliable page information.
-
-### 5.4 Retrieval layer
-
-The retrieval process uses:
-
-- `all-MiniLM-L6-v2` from Sentence Transformers.
-- FAISS `IndexFlatL2`.
-- Euclidean distance for nearest-neighbor ranking.
-- A configurable result count, currently five results for chat.
-
-The search first gets a broader set of candidates and then filters them by the
-requested document IDs. This allows a question to be restricted to the files
-uploaded in the current frontend session.
-
-### 5.5 Generation layer
-
-The backend creates a prompt containing:
-
-- Retrieved document passages.
-- Source numbers.
-- Filename and page information when available.
-- Optional graph facts.
-- Instructions not to invent source numbers.
-- A fallback statement when the context does not answer the question.
-
-Ollama generates the final answer locally. Ollama is not required for upload or
-FAISS indexing, but it is required for generated chat answers.
-
-## 6. Technologies and Tools Used
-
-### Backend
-
-| Technology | Purpose |
-|---|---|
-| Python | Main implementation language |
-| FastAPI | HTTP API framework |
-| Uvicorn | Local ASGI server |
-| python-multipart | Multipart upload parsing |
-| PyMuPDF (`fitz`) | PDF text extraction |
-| `python-docx` | DOCX paragraph and table extraction |
-| Sentence Transformers | Text embeddings |
-| `all-MiniLM-L6-v2` | Embedding model |
-| FAISS | Vector index and similarity search |
-| NumPy | Embedding and metadata persistence |
-| Ollama | Local language model generation |
-| `httpx` | Timeout and connection error handling |
-| Neo4j Python driver | Optional graph integration |
-
-### Frontend
-
-| Technology | Purpose |
-|---|---|
-| Streamlit | Student-friendly web user interface |
-| Requests | Calls to the FastAPI backend |
-| Custom CSS | Dark theme and chat layout |
-
-### Development tools
-
-- PowerShell on Windows.
-- FastAPI interactive documentation at `/docs`.
-- Neo4j Browser at `http://localhost:7474` when Neo4j is enabled.
-- Local Ollama model `llama3.2`.
-
-## 7. Module-wise Implementation and Progress
-
-| Module | Main file | Status | Details |
-|---|---|---|---|
-| FastAPI application | `backend/main.py` | Completed | Health, upload, ingest, and chat routes |
-| PDF extraction | `document_service.py` | Completed | PyMuPDF extracts readable text per page |
-| TXT extraction | `document_service.py` | Completed | UTF-8 and UTF-8 BOM support |
-| DOCX extraction | `document_service.py` | Completed | Paragraphs and table rows are extracted |
-| Text normalization | `document_service.py` | Completed | Whitespace is normalized before chunking |
-| Text chunking | `document_service.py` | Completed | Simple 800-character chunks |
-| Embedding generation | `embedding_model.py` | Completed | `all-MiniLM-L6-v2` |
-| Vector storage | `document_service.py` | Completed | FAISS plus NumPy metadata |
-| Document metadata | `document_service.py` | Completed | UUID, filename, type, chunks |
-| Semantic retrieval | `document_service.py` | Completed | FAISS nearest-neighbor search |
-| LLM generation | `backend/main.py` | Completed | Ollama `llama3.2` |
-| Source citations | Backend and Streamlit | Completed | Rank, filename, page, chunk, distance |
-| Streamlit upload UI | `frontend/frontend.py` | Completed | Multiple PDF/TXT/DOCX files |
-| Streamlit chat UI | `frontend/frontend.py` | Completed | Session messages and source expanders |
-| Health monitoring | Backend and Streamlit | Completed | Backend and optional Neo4j status |
-| Neo4j graph helper | `backend/graph_service.py` | Optional | Document, chunk, and entity relationships |
-| OCR | Not implemented | Remaining | Scanned image PDFs are not read |
-| Hybrid BM25 retrieval | Not implemented | Remaining | Current retrieval is FAISS-only |
-| Reranking | Not implemented | Remaining | No cross-encoder stage |
-| Evaluation metrics | Not implemented | Remaining | No Precision@5, Recall, MRR, or latency suite |
-| Document management APIs | Not implemented | Remaining | No list/delete/download/rename routes |
-
-## 8. Database, API, and System Integration
-
-### 8.1 File storage
-
-Original files are stored in:
-
-```text
-backend/uploads/
-```
-
-The stored filename is generated with `uuid.uuid4().hex`, so two uploaded
-files with the same original name do not overwrite each other. The original
-filename remains in metadata for display and citation.
-
-### 8.2 Metadata storage
-
-`documents.json` stores document-level records:
+Returns the backend and optional Neo4j status, for example:
 
 ```json
-{
-  "document_id": "generated-id",
-  "filename": "research.pdf",
-  "file_type": "pdf",
-  "chunks": 12
-}
+{"backend": "ok", "neo4j": "disabled"}
 ```
 
-`texts.npy` stores chunk-level dictionaries, including:
+### `GET /metrics`
 
-- `text`
-- `document_id`
-- `filename`
-- `file_type`
-- `chunk_number`
-- optional `page`
+Returns total requests, successful requests, error requests, and average
+request duration in milliseconds.
 
-### 8.3 API endpoints
+### `POST /documents/upload`
 
-#### `GET /health`
-
-Returns backend and Neo4j status.
-
-Example:
-
-```json
-{
-  "backend": "ok",
-  "neo4j": "unavailable"
-}
-```
-
-#### `POST /documents/upload`
-
-Accepts one or more files under the multipart field `files`.
-
-```powershell
-curl.exe -X POST `
-  -F "files=@C:\documents\research.pdf" `
-  -F "files=@C:\documents\notes.txt" `
-  http://127.0.0.1:8000/documents/upload
-```
-
-The response separates successful and failed files:
+Accepts multiple files under the multipart field `files`. Returns:
 
 ```json
 {
   "message": "Uploaded 1 file(s)",
   "documents": [
     {
-      "document_id": "abc123",
-      "filename": "research.pdf",
+      "document_id": "generated-id",
+      "filename": "report.pdf",
       "file_type": "pdf",
-      "chunks": 8
+      "chunks": 4
     }
   ],
   "failed": []
 }
 ```
 
-#### `GET /llm`
+Each failed file includes its filename and a useful processing error. OCR is
+performed locally; missing Tesseract does not result in a false successful
+empty document.
 
-Required parameter:
+### `GET /llm`
 
-```text
-query
-```
+Requires `query` and accepts repeated `document_ids` values to scope retrieval.
+The response contains `answer`, `sources`, and `graph_facts`. Source records may
+include filename, page, chunk number, rank, FAISS distance, BM25 score, RRF
+score, and retrieved text. Existing response keys are retained.
 
-Optional repeated parameter:
+The response is extended with `confidence`, `citations`, and `warnings`.
+`confidence` contains the overall score and status, calibration status,
+normalized component scores, claim verification counts and details. The engine
+combines evidence relevance (45%), retrieval agreement (25%), evidence coverage
+(20%), and source integrity (10%). Weights and thresholds are configurable
+through `HEBCE_WEIGHT_*`, `HEBCE_HIGH_THRESHOLD`, and
+`HEBCE_MEDIUM_THRESHOLD`.
 
-```text
-document_ids
-```
+The score is an uncalibrated heuristic: evidence relevance is a normalized
+RRF/rank signal, and claim support is lexical term overlap rather than
+semantic entailment. It is not a calibrated probability. No Cross-Encoder
+reranker is used.
 
-Example:
+## Configuration and installation
 
-```text
-/llm?query=What%20is%20the%20main%20idea%3F&document_ids=abc123
-```
+### Python backend
 
-The response includes:
-
-- `answer`
-- `sources`
-- `graph_facts`
-
-#### `GET /ingest`
-
-Reads `.txt` files from `backend/docs/` and indexes them. Normal frontend
-uploads should use `/documents/upload`.
-
-### 8.4 Optional Neo4j integration
-
-The graph helper uses:
-
-```text
-(Document)-[:HAS_CHUNK]->(Chunk)-[:MENTIONS]->(Entity)
-```
-
-Neo4j settings are read from:
-
-- `NEO4J_URI`
-- `NEO4J_USERNAME`
-- `NEO4J_PASSWORD`
-- `NEO4J_DATABASE`
-
-The default test values are:
-
-```text
-URI: neo4j://127.0.0.1:7687
-Username: neo4j
-Database: RAG
-```
-
-If Neo4j is stopped, the API reports it as unavailable and the FAISS flow
-continues. Graph failures do not replace the main document retrieval path.
-
-### 8.5 Ollama integration
-
-The backend uses the local `llama3.2` model. It handles:
-
-- Ollama not running: HTTP 503.
-- Ollama timeout: HTTP 504.
-- Ollama model/API error: HTTP 502.
-
-The user must start Ollama separately:
+From the repository root, create/activate a virtual environment as desired and
+install backend packages:
 
 ```powershell
-ollama serve
-ollama run llama3.2
+Set-Location .\backend
+python -m pip install -r requirements.txt
 ```
 
-## 9. Testing Strategy and Test Cases
+The backend needs Python packages in `backend/requirements.txt`, including
+FastAPI, PyMuPDF, `pytesseract`, Pillow, Sentence Transformers, `rank-bm25`,
+FAISS, Ollama, and the Neo4j driver.
 
-Testing focuses on the complete upload-to-answer flow and on clear failure
-messages.
+### Tesseract executable
 
-### 9.1 Static and import checks
+`pytesseract` is a wrapper; install the Tesseract OCR program separately.
 
-```powershell
-cd C:\Users\kadap\Pictures\FastApi
-python -m compileall backend frontend
-```
+- **Windows:** install Tesseract with the
+  [UB Mannheim installer](https://github.com/UB-Mannheim/tesseract/wiki) and
+  add `tesseract.exe` to `PATH`. If needed, set `TESSERACT_CMD` to its full
+  executable path in the same terminal before starting FastAPI.
+- **Debian/Ubuntu Linux:**
 
-This checks Python syntax for the FastAPI and Streamlit files.
+  ```bash
+  sudo apt update
+  sudo apt install tesseract-ocr tesseract-ocr-eng
+  ```
 
-### 9.2 Backend startup test
+  Tesseract should be available on `PATH`; otherwise set `TESSERACT_CMD`.
 
-```powershell
-cd C:\Users\kadap\Pictures\FastApi\backend
-python -m uvicorn main:app --reload
-```
+PyMuPDF renders PDF pages, so no Poppler or separate PDF renderer is required.
+Install Tesseract language data for any non-English language selected.
 
-Then open:
-
-```text
-http://127.0.0.1:8000/docs
-http://127.0.0.1:8000/health
-```
-
-### 9.3 Functional test cases
-
-| ID | Test case | Expected result |
+| Environment variable | Default | Description |
 |---|---|---|
-| T01 | Start FastAPI | API starts on port 8000 |
-| T02 | Open `/health` | Returns backend status |
-| T03 | Upload a readable PDF | File is stored, extracted, chunked, and indexed |
-| T04 | Upload a UTF-8 TXT file | Text is indexed successfully |
-| T05 | Upload a DOCX with paragraphs | Paragraph content is indexed |
-| T06 | Upload a DOCX with tables | Table row content is indexed |
-| T07 | Upload multiple files | Valid files are processed in one request |
-| T08 | Upload `.jpg` or another unsupported type | File appears in `failed` with a useful message |
-| T09 | Upload an empty file | File is rejected as unreadable/empty |
-| T10 | Upload a corrupted PDF | File is reported as failed |
-| T11 | Upload an invalid DOCX | File is reported as failed |
-| T12 | Ask a blank question | API returns HTTP 400 |
-| T13 | Ask a question with Ollama stopped | API returns HTTP 503 |
-| T14 | Ask a question with selected document IDs | Results are restricted to those IDs |
-| T15 | Ask a question with no relevant index | Returns no relevant documents |
-| T16 | Stop Neo4j and upload a file | Main FAISS flow remains usable |
-| T17 | Inspect Streamlit source expander | Filename, rank, passage, and distance appear |
+| `TESSERACT_CMD` | Executable on `PATH` | Local Tesseract executable |
+| `DOCUMIND_OCR_LANGUAGE` | `eng` | Tesseract language code |
+| `DOCUMIND_OCR_DPI` | `200` | PDF OCR render DPI (72–600) |
+| `DOCUMIND_OCR_MIN_TEXT_CHARS` | `20` | Minimum native PDF page text length before OCR |
+| `DOCUMIND_RETRIEVAL_MODE` | `hybrid` | `hybrid`, `dense`, or `bm25` |
+| `DOCUMIND_BM25_CANDIDATES` | `20` | Maximum BM25 candidates |
+| `DOCUMIND_FAISS_CANDIDATES` | `20` | Maximum FAISS candidates |
+| `DOCUMIND_RRF_K` | `60` | Reciprocal Rank Fusion constant |
+| `DOCUMIND_FINAL_TOP_K` | `5` | Final chunks passed to Ollama |
+| `HEBCE_WEIGHT_E` | `0.45` | Evidence relevance weight |
+| `HEBCE_WEIGHT_A` | `0.25` | Retrieval agreement weight |
+| `HEBCE_WEIGHT_C` | `0.20` | Evidence coverage weight |
+| `HEBCE_WEIGHT_S` | `0.10` | Source integrity weight |
+| `HEBCE_HIGH_THRESHOLD` | `80` | High-confidence display threshold |
+| `HEBCE_MEDIUM_THRESHOLD` | `50` | Medium-confidence display threshold |
 
-### 9.4 Manual frontend test
+The embedding model uses Sentence Transformers and is loaded locally. First
+use may require downloading the embedding model; after it is cached, set
+`HF_HUB_OFFLINE=1` to prevent model-hub access.
 
-```powershell
-cd C:\Users\kadap\Pictures\FastApi\frontend
-pip install -r requirements.txt
-streamlit run frontend.py
-```
+Compare retrieval stages on the same indexed documents by restarting FastAPI
+with `DOCUMIND_RETRIEVAL_MODE=bm25`, `dense`, or `hybrid`. The checked-in small
+test corpus validates rankings and computes standard top-K metrics with mocked
+embeddings; it is not evidence of improved accuracy on real corpora.
 
-Open `http://localhost:8501`, upload a document from the sidebar, and ask a
-question in the chat input.
+### React/Vite frontend
 
-## 10. Implementation Results
-
-The implemented baseline provides a working local RAG pipeline:
-
-1. A user selects one or more supported documents.
-2. Streamlit sends them to FastAPI as multipart data.
-3. FastAPI validates the extension and stores each original file.
-4. The matching extractor produces normalized text.
-5. Text is divided into chunks.
-6. Embeddings are generated with `all-MiniLM-L6-v2`.
-7. FAISS is rebuilt with the stored chunk metadata.
-8. The question is embedded and matched against the index.
-9. Retrieved passages are inserted into the Ollama prompt.
-10. The answer and citations are returned to Streamlit.
-
-The implementation was checked with:
-
-- Python compilation of backend and frontend files.
-- FastAPI import/startup.
-- Vite-independent Streamlit startup.
-- Health status request.
-- Real TXT upload through the browser.
-- Successful document indexing with returned chunk count.
-- Offline Neo4j fallback behavior.
-- Clear Ollama connection error handling.
-
-## 11. Screenshots
-
-The Streamlit interface was checked at `http://localhost:8501`.
-
-### Screenshot 1: Initial Streamlit screen
-
-The initial screen contains:
-
-- Dark application theme.
-- Sidebar document uploader.
-- Backend online/offline status.
-- Empty uploaded-file area.
-- Welcome chat area.
-- Chat input at the bottom.
-
-### Screenshot 2: Uploaded document state
-
-After a successful upload, the sidebar displays:
-
-- Original filename.
-- Ready status.
-- Document count.
-
-The backend response also includes the generated document ID and chunk count.
-
-### Screenshot 3: Answer and source state
-
-After Ollama answers a question, the chat displays the answer. The source
-expander displays the retrieved citation, passage text, and FAISS distance.
-
-For a report submission, capture these three states from the running
-Streamlit application and place the images in a `screenshots/` folder beside
-this document:
-
-```text
-screenshots/
-├── 01-streamlit-empty.png
-├── 02-streamlit-uploaded.png
-└── 03-streamlit-answer-sources.png
-```
-
-## 12. Error Handling
-
-The backend handles:
-
-- Unsupported file extensions.
-- Empty or unreadable documents.
-- Invalid DOCX packages.
-- Corrupted PDF files.
-- UTF-8 text reading errors.
-- File-system write errors.
-- Missing FAISS index.
-- Missing relevant documents.
-- Ollama connection failures.
-- Ollama timeouts.
-- Ollama response errors.
-- Neo4j being unavailable.
-
-Upload errors are returned per file so that one invalid file does not prevent
-other valid files in the same request from being processed.
-
-## 13. Security and Reliability Notes
-
-This is a local student prototype, not a public production service.
-
-Current protections and reliability choices:
-
-- File extensions are checked before extraction.
-- Stored filenames are UUID-based.
-- Original filenames are retained only as metadata.
-- The upload endpoint does not execute uploaded files.
-- CORS is restricted to the local development frontend origins used by the
-  project.
-- Neo4j is optional and isolated from the FAISS path.
-- Service errors are converted into understandable HTTP responses.
-
-Recommended future improvements:
-
-- Add maximum file-size validation.
-- Validate MIME types in addition to extensions.
-- Add authentication before exposing the API outside localhost.
-- Move generated metadata to a real database.
-- Add cleanup for failed uploads.
-- Add rate limits and request logging.
-
-## 14. How to Run the Complete Backend and Frontend
-
-### Terminal 1: FastAPI
+The frontend reads the backend base URL from `VITE_API_BASE_URL`. Copy the
+example file and adjust the URL only if needed:
 
 ```powershell
-cd C:\Users\kadap\Pictures\FastApi\backend
-pip install -r requirements.txt
+Set-Location .\frontend
+Copy-Item .env.example .env
+npm install
+npm run dev
+```
+
+The default is `http://127.0.0.1:8000`. Build the production bundle with
+`npm run build`; preview it with `npm run preview`.
+
+### Start FastAPI
+
+In another terminal:
+
+```powershell
+Set-Location .\backend
 python -m uvicorn main:app --reload
 ```
 
-### Terminal 2: Ollama
+Open the Vite URL shown in the terminal (normally `http://localhost:5173`).
+FastAPI interactive docs are at `http://127.0.0.1:8000/docs`.
+
+Ollama is a separate local service required for generated answers:
 
 ```powershell
 ollama serve
 ollama run llama3.2
 ```
 
-### Terminal 3: Streamlit
+Neo4j is optional. Configure `NEO4J_URI`, `NEO4J_USERNAME`, `NEO4J_PASSWORD`,
+and `NEO4J_DATABASE` before starting FastAPI if using the graph helper.
+
+## Validation
+
+Run backend OCR/ingestion regression tests from the repository root:
 
 ```powershell
-cd C:\Users\kadap\Pictures\FastApi\frontend
-pip install -r requirements.txt
-streamlit run frontend.py
+python -m pytest backend/tests -q
+python -m compileall -q backend
 ```
 
-Use:
+The automated OCR tests mock Tesseract and hybrid retrieval tests mock
+embedding inference, so they do not require Tesseract or model downloads.
+For a real local OCR smoke test, upload a scanned PDF or image after setting
+up Tesseract.
 
-- FastAPI: `http://127.0.0.1:8000`
-- API docs: `http://127.0.0.1:8000/docs`
-- Streamlit: `http://localhost:8501`
+Build the frontend:
 
-Neo4j can be started separately, but it is not required for FAISS retrieval or
-document uploads.
+```powershell
+Set-Location .\frontend
+npm run build
+```
 
-## 15. Future Work
+## Current limitations
 
-The next practical improvements should be completed in this order:
-
-1. Add document list, delete, and download endpoints.
-2. Add a configured maximum upload size.
-3. Add MIME validation and safer temporary-file cleanup.
-4. Add OCR for scanned PDFs.
-5. Add hybrid FAISS and BM25 retrieval.
-6. Add reranking for the top retrieved chunks.
-7. Add automated retrieval and answer-quality evaluation.
-8. Add formal confidence calculation.
-9. Improve Neo4j entity extraction.
-10. Add optional user accounts and persistent chat history.
-
-## 16. Conclusion
-
-DocuMind currently works as a local, document-aware RAG prototype. Its main
-strength is the simple and understandable flow from Streamlit upload to
-FastAPI extraction, FAISS retrieval, and Ollama generation. PDF, TXT, and DOCX
-documents are supported, source metadata is preserved, and optional Neo4j
-features do not block the main application.
-
-The completed baseline is suitable for demonstrating document upload,
-semantic search, grounded question answering, and source citation. Advanced
-research features such as hybrid retrieval, reranking, OCR, formal evaluation,
-and user management remain future work rather than completed functionality.
+- Browser chat/document state is not persisted across refreshes.
+- OCR quality depends on scan clarity, Tesseract language data, and DPI.
+- HEBCE is implemented but remains heuristic and uncalibrated. Its claim
+  verifier uses lexical overlap and does not guarantee factual correctness.
+- Cross-Encoder reranking is not used; the pipeline uses BM25, FAISS, and RRF.
+- The toy retrieval evaluation is for regression coverage only; no
+  representative-corpus retrieval or answer-quality results are included.
+- Neo4j provides optional simple entity facts, not full relationship
+  extraction.
+- There is no authentication or per-user data isolation; do not expose this
+  student prototype publicly without adding appropriate access controls.

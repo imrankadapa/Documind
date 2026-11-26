@@ -4,8 +4,11 @@ python-multipart
 faiss-cpu
 numpy
 sentence-transformers
+rank-bm25
 ollama
 httpx
 PyMuPDF
+pytesseract
+pillow
 python-docx
 neo4j
