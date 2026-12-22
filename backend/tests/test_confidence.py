@@ -39,6 +39,28 @@ def test_different_retriever_results_have_zero_agreement():
     assert retrieval_agreement(["a", "b"], ["c", "d"]) == 0.0
 
 
+def test_confidence_agreement_ignores_candidates_outside_answer_context():
+    records = [
+        source("The project started in January.", chunk_id="doc-1:1",
+               rrf_score=1 / 61),
+        source("The project budget is five million dollars.",
+               document_id="doc-2", filename="budget.pdf", page=8,
+               chunk_id="doc-2:1", rrf_score=1 / 62),
+    ]
+    answer = (
+        "The project started in January. "
+        "The project budget is five million dollars."
+    )
+    bm25_ids = ["doc-1:1", "doc-2:1"] + [f"bm25:{i}" for i in range(18)]
+    faiss_ids = ["doc-1:1", "doc-2:1"] + [f"faiss:{i}" for i in range(18)]
+
+    result = evaluate_confidence(answer, records, bm25_ids, faiss_ids)
+
+    assert result["verification"]["supported_claims"] == 2
+    assert result["components"]["retrieval_agreement"] == 1.0
+    assert result["score"] > 95
+
+
 def test_supported_claim_maps_to_source_citation():
     records = [source("The contract total is 42 dollars and is due on Friday.")]
     verification = evaluate_confidence(
@@ -50,6 +72,33 @@ def test_supported_claim_maps_to_source_citation():
     claim = verification["verification"]["supported"][0]
     assert claim["source"]["filename"] == "report.pdf"
     assert claim["source"]["page"] == 3
+
+
+def test_short_claims_with_source_citations_match_long_evidence_chunks():
+    passage = "A general introduction to machine learning. " * 12
+    passage += "Customer segmentation, anomaly detection, topic modeling."
+    records = [source(passage)]
+    answer = (
+        "- Customer segmentation (Source 2: ML_Machine_Learning.docx, chunk 8)\n"
+        "- Anomaly detection (Source 2: ML_Machine_Learning.docx, chunk 8)\n"
+        "- Topic modeling (Source 2: ML_Machine_Learning.docx, chunk 8)"
+    )
+
+    verification = evaluate_confidence(
+        answer,
+        records,
+        ["doc-1:1"],
+        ["doc-1:1"],
+    )
+
+    assert verification["verification"]["supported_claims"] == 3
+    assert verification["verification"]["unsupported_claims"] == 0
+    assert [item["claim"] for item in verification["verification"]["supported"]] == [
+        "Customer segmentation",
+        "Anomaly detection",
+        "Topic modeling",
+    ]
+    assert verification["components"]["evidence_coverage"] == 1.0
 
 
 def test_relevant_but_nonmatching_evidence_marks_claim_unsupported():

@@ -187,8 +187,10 @@ HEBCE combines four normalized components:
 
 Evidence relevance uses normalized RRF or reciprocal-rank values. Retrieval
 agreement uses Jaccard agreement between BM25 and FAISS chunk IDs. Evidence
-coverage calculates claim support using lexical overlap and conflict heuristics.
-Source integrity checks document ID, filename, chunk ID, text, and page metadata.
+coverage calculates claim support using sentence-level lexical term coverage
+and conflict heuristics, excluding source citations from answer claims. This is
+not semantic entailment. Source integrity checks document ID, filename, chunk
+ID, text, and page metadata.
 
 Display categories are:
 

@@ -204,7 +204,8 @@ request duration in milliseconds.
 `GET /llm` also returns a structured `confidence` object:
 
 - evidence relevance from provisional normalized RRF/rank signals,
-- BM25/FAISS Jaccard agreement,
+- BM25/FAISS Jaccard agreement over each retriever's top candidates, limited
+  to the number of passages passed to the answer model,
 - claim-by-claim evidence coverage,
 - source and passage traceability integrity,
 - supported, partial, unsupported, and conflicting claims,
@@ -226,3 +227,5 @@ weights are 45%, 25%, 20%, and 10%.
 - Cross-Encoder reranking is not used; retrieval uses BM25, FAISS, and RRF.
 - Evaluation metrics on the research paper's legal/medical corpus have not
   been independently reproduced.
+#   d o c u m i n d  
+ 

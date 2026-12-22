@@ -137,9 +137,12 @@ through `HEBCE_WEIGHT_*`, `HEBCE_HIGH_THRESHOLD`, and
 `HEBCE_MEDIUM_THRESHOLD`.
 
 The score is an uncalibrated heuristic: evidence relevance is a normalized
-RRF/rank signal, and claim support is lexical term overlap rather than
-semantic entailment. It is not a calibrated probability. No Cross-Encoder
-reranker is used.
+RRF/rank signal, and claim support is sentence-level lexical term coverage
+rather than semantic entailment. Source citations are excluded from answer
+claims. It is not a calibrated probability. No Cross-Encoder reranker is used.
+Retrieval agreement compares each retriever's top candidates, limited to the
+number of passages supplied to the answer model, so unused candidates do not
+lower confidence.
 
 ## Configuration and installation
 

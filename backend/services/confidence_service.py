@@ -1,6 +1,11 @@
 import os
 import re
 
+_SOURCE_CITATION_RE = re.compile(
+    r"\[\s*source\s+\d+[^\]]*\]|\(\s*source\s+\d+[^)]*\)",
+    re.IGNORECASE,
+)
+
 
 def _setting(name, default):
     try:
@@ -43,9 +48,14 @@ def evidence_relevance(records):
     return sum(1.0 / rank for rank in ranks) / len(ranks)
 
 
-def retrieval_agreement(bm25_chunk_ids, faiss_chunk_ids):
-    bm25 = set(str(item) for item in (bm25_chunk_ids or []) if item)
-    faiss = set(str(item) for item in (faiss_chunk_ids or []) if item)
+def retrieval_agreement(bm25_chunk_ids, faiss_chunk_ids, top_k=None):
+    bm25_ids = list(bm25_chunk_ids or [])
+    faiss_ids = list(faiss_chunk_ids or [])
+    if top_k is not None:
+        bm25_ids = bm25_ids[:top_k]
+        faiss_ids = faiss_ids[:top_k]
+    bm25 = set(str(item) for item in bm25_ids if item)
+    faiss = set(str(item) for item in faiss_ids if item)
     union = bm25 | faiss
     if not union:
         return 0.0
@@ -75,14 +85,14 @@ def source_integrity(records):
 
 
 def extract_claims(answer):
-    text = re.sub(r"\[[Ss]ource \d+\]", "", str(answer or ""))
+    text = _SOURCE_CITATION_RE.sub("", str(answer or ""))
     pieces = re.split(r"(?<=[.!?])\s+|\n+", text)
     claims = []
     seen = set()
     for piece in pieces:
         claim = re.sub(r"^\s*(?:[-*]|\d+[.)])\s*", "", piece).strip()
         words = re.findall(r"\b[\w-]+\b", claim)
-        if len(words) < 4:
+        if len(words) < 2:
             continue
         key = claim.casefold()
         if key not in seen:
@@ -109,29 +119,35 @@ def classify_claim(claim, evidence_records):
         return "unsupported", None, 0.0
 
     best = None
+    best_sentence = None
     best_overlap = 0.0
     for source in evidence_records:
         evidence = str(source.get("text", ""))
-        evidence_terms = _claim_terms(evidence)
-        union = claim_terms | evidence_terms
-        overlap = len(claim_terms & evidence_terms) / len(union) if union else 0.0
-        if overlap > best_overlap:
-            best_overlap = overlap
-            best = source
+        sentences = re.split(r"(?<=[.!?])\s+|\n+", evidence)
+        for sentence in sentences:
+            evidence_terms = _claim_terms(sentence)
+            overlap = (
+                len(claim_terms & evidence_terms) / len(claim_terms)
+                if claim_terms
+                else 0.0
+            )
+            if overlap > best_overlap:
+                best_overlap = overlap
+                best = source
+                best_sentence = sentence
 
-    if best is None:
+    if best is None or best_sentence is None:
         return "unsupported", None, 0.0
 
-    evidence_text = str(best.get("text", ""))
     conflicting = (
-        _negation_terms(claim) != _negation_terms(evidence_text)
+        _negation_terms(claim) != _negation_terms(best_sentence)
         and best_overlap >= 0.08
     )
     if conflicting:
         return "conflicting", best, best_overlap
-    if best_overlap >= 0.20:
+    if best_overlap >= 0.80:
         return "supported", best, best_overlap
-    if best_overlap >= 0.08:
+    if best_overlap >= 0.40:
         return "partially_supported", best, best_overlap
     return "unsupported", best, best_overlap
 
@@ -199,7 +215,11 @@ def evaluate_confidence(answer, sources, bm25_chunk_ids=None,
                         faiss_chunk_ids=None):
     records = sources or []
     e = evidence_relevance(records)
-    a = retrieval_agreement(bm25_chunk_ids, faiss_chunk_ids)
+    a = retrieval_agreement(
+        bm25_chunk_ids,
+        faiss_chunk_ids,
+        top_k=len(records),
+    )
     verification = verify_claims(answer, records)
     c = verification["coverage"]
     s = source_integrity(records)
